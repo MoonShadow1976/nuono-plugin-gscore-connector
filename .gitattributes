@@ -1,0 +1,2 @@
+# 统一使用 LF，避免 Windows 检出时按 core.autocrlf 转换成 CRLF。
+* text=auto eol=lf
