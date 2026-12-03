@@ -352,6 +352,148 @@ async fn forwards_group_message_as_unified_gscore_receive() {
     host.shutdown().await.expect("关闭宿主");
 }
 
+fn assert_reply_content(receive: &MessageReceive, text: &str, reply_id: &str, image: &str) {
+    assert!(
+        receive
+            .content
+            .iter()
+            .any(|message| message.type_str() == "text")
+    );
+    // GsCore 新协议：reply = 引用正文，reply_id = 被引消息 ID。
+    assert!(
+        receive
+            .content
+            .iter()
+            .any(|message| { message.type_str() == "reply" && message.data_str() == Some(text) })
+    );
+    assert!(receive.content.iter().any(|message| {
+        message.type_str() == "reply_id" && message.data_str() == Some(reply_id)
+    }));
+    // 引用图必须从统一消息体拆成顶层 image 段，插件才能从 ev.image_list 读到。
+    let images = receive
+        .content
+        .iter()
+        .filter(|message| message.type_str() == "image" && message.data_str() == Some(image))
+        .count();
+    assert_eq!(images, 1, "引用图应恰好上报一次");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qq_official_reply_snapshot_reports_text_id_and_images() {
+    let core = MockCore::start().await;
+    let (host, mounted) = mount_plugin(&core).await;
+
+    // 统一消息体已经带 reply 快照；原生 raw 不再提供 msg_elements。
+    let event = json!({
+        "post_type": "message",
+        "message_type": "private",
+        "platform": "qq_official",
+        "self_id": 102679542,
+        "user_id": "789BBEAE7C5853743BEDC07EEFF3B37E",
+        "message_id": "ROBOT1.0_quote",
+        "raw_message": "爱米斯1c",
+        "route": {"platform": "qq_official", "instance_id": "qqgroup", "bot_self_id": "102679542"},
+        "message": [
+            {
+                "type": "reply",
+                "data": {
+                    "id": "REFIDX_quoted",
+                    "text": "被引用的声骸截图",
+                    "sender_id": "member-quoted",
+                    "images": ["https://example.com/quoted.png"]
+                }
+            },
+            {"type": "text", "data": {"text": "爱米斯1c"}}
+        ],
+        "sender": {
+            "user_id": "789BBEAE7C5853743BEDC07EEFF3B37E",
+            "nickname": "磨山者",
+            "role": "member"
+        },
+        "raw": {
+            "id": "ROBOT1.0_quote",
+            "content": "爱米斯1c",
+            "message_type": 103,
+            "author": {"user_openid": "789BBEAE7C5853743BEDC07EEFF3B37E"},
+            "timestamp": "2026-12-03T20:31:34+08:00"
+        }
+    });
+    assert!(matches!(
+        dispatch(&mounted, &event).await,
+        PluginResponse::Continue
+    ));
+
+    let receive = next_receive(&core, Duration::from_secs(5))
+        .await
+        .expect("引用消息应上报一条 MessageReceive");
+    assert_eq!(receive.bot_id, "qqgroup");
+    assert_eq!(receive.bot_self_id, "102679542");
+    assert_eq!(receive.user_type, "direct");
+    assert_eq!(receive.user_id, "789BBEAE7C5853743BEDC07EEFF3B37E");
+    assert_reply_content(
+        &receive,
+        "被引用的声骸截图",
+        "REFIDX_quoted",
+        "https://example.com/quoted.png",
+    );
+
+    mounted.shutdown().await.expect("关闭插件");
+    host.shutdown().await.expect("关闭宿主");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onebot_reply_snapshot_reports_text_id_and_images() {
+    let core = MockCore::start().await;
+    let (host, mounted) = mount_plugin(&core).await;
+
+    let event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "platform": "onebot",
+        "self_id": 10000,
+        "user_id": 999,
+        "group_id": 8888,
+        "message_id": "42",
+        "raw_message": "表情 要图",
+        "route": route_value(),
+        "message": [
+            {
+                "type": "reply",
+                "data": {
+                    "id": "41",
+                    "text": "被引用的图片",
+                    "sender_id": "777",
+                    "images": ["https://example.com/onebot-quoted.png"]
+                }
+            },
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": "表情 要图"}}
+        ],
+        "sender": {"user_id": 999, "nickname": "季落", "role": "member"}
+    });
+    assert!(matches!(
+        dispatch(&mounted, &event).await,
+        PluginResponse::Continue
+    ));
+
+    let receive = next_receive(&core, Duration::from_secs(5))
+        .await
+        .expect("引用消息应上报一条 MessageReceive");
+    assert_eq!(receive.bot_id, "onebot");
+    assert_eq!(receive.bot_self_id, "10000");
+    assert_eq!(receive.group_id.as_deref(), Some("8888"));
+    assert_eq!(receive.user_id, "999");
+    assert_reply_content(
+        &receive,
+        "被引用的图片",
+        "41",
+        "https://example.com/onebot-quoted.png",
+    );
+
+    mounted.shutdown().await.expect("关闭插件");
+    host.shutdown().await.expect("关闭宿主");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_filter_and_private_messages_respect_configuration() {
     let core = MockCore::start().await;

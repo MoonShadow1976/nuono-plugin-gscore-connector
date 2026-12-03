@@ -293,12 +293,18 @@ impl<'a> ContentBuilder<'a> {
                     }
                     "reply" | "reply_id" => {
                         // GsCore 新协议：reply 放被引用正文，reply_id 放平台消息 ID。
-                        // 旧事件只有 ID 字符串时 reply 缺失，仍按 reply_id 上报。
+                        // 统一消息体的引用图快照（reply.data.images）必须拆成顶层 image 段，
+                        // GsCore 插件才能从 ev.image_list 读到被引用图片。
                         if let Some(text) = reply_text_of(data) {
                             content.push(Message::new("reply", Value::String(text)));
                         }
                         if let Some(id) = value_to_id(data) {
                             content.push(Message::reply_id(id));
+                        }
+                        if self.config.forward_images {
+                            for source in reply_images_of(data) {
+                                self.push_reply_image(&source, &mut content).await;
+                            }
                         }
                     }
                     "record" | "voice" => {
@@ -347,6 +353,23 @@ impl<'a> ContentBuilder<'a> {
             }
         }
         content
+    }
+
+    /// 引用图按 GsCore 协议拆成顶层 `image` 段，并与当前消息图片去重。
+    async fn push_reply_image(&self, source: &str, content: &mut Vec<Message>) {
+        let source = source.trim();
+        if source.is_empty() {
+            return;
+        }
+        let already_reported = content
+            .iter()
+            .any(|segment| segment.type_str() == "image" && segment.data_str() == Some(source));
+        if already_reported {
+            return;
+        }
+        if let Some(message) = self.resolve_image(source).await {
+            content.push(message);
+        }
     }
 
     /// 图片：可直接访问的 URL/base64 原样上报，其余交给适配器统一读取后转 base64。
@@ -656,6 +679,37 @@ fn reply_text_of(data: &Value) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())
 }
 
+/// 引用段里的图片快照（统一消息体 `reply.data.images`）。
+///
+/// 兼容字符串数组与对象形式（`url`/`file`），并按顺序去重。
+fn reply_images_of(data: &Value) -> Vec<String> {
+    let Some(images) = data.get("images").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut sources = Vec::new();
+    for image in images {
+        let source = image.as_str().map(str::to_string).or_else(|| {
+            image
+                .get("url")
+                .or_else(|| image.get("file"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        let Some(source) = source else {
+            continue;
+        };
+        let source = source.trim();
+        if !source.is_empty()
+            && !sources
+                .iter()
+                .any(|existing: &String| existing.as_str() == source)
+        {
+            sources.push(source.to_string());
+        }
+    }
+    sources
+}
+
 /// 提取消息段里的媒体来源。图片优先取可下载的 `url`，其余按 `file`/`source`/`path` 兜底。
 fn media_source<'a>(data: &'a Value, prefer_url: bool) -> Option<&'a str> {
     let direct = |value: &'a Value| value.as_str().filter(|text| !text.trim().is_empty());
@@ -755,6 +809,32 @@ mod tests {
         );
         assert_eq!(reply_text_of(&json!({"id": "41", "text": "  "})), None);
         assert_eq!(reply_text_of(&json!("41")), None);
+    }
+
+    #[test]
+    fn reply_images_are_extracted_from_unified_snapshot() {
+        let data = json!({
+            "id": "REFIDX_quoted==",
+            "text": "被引用的声骸截图",
+            "images": [
+                "https://example.com/quoted.png",
+                "https://example.com/quoted.png",
+                {"url": "https://example.com/nested.jpg"},
+                {"file": "https://example.com/object.png"},
+                "",
+                42
+            ]
+        });
+        assert_eq!(
+            reply_images_of(&data),
+            vec![
+                "https://example.com/quoted.png".to_string(),
+                "https://example.com/nested.jpg".to_string(),
+                "https://example.com/object.png".to_string()
+            ]
+        );
+        assert!(reply_images_of(&json!({"id": "41"})).is_empty());
+        assert!(reply_images_of(&json!({"images": []})).is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # nuono-plugin-gscore-connector
 
-当前版本：**1.0.1**
+当前版本：**1.0.2**
 
 Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bots/gsuid_core) 之间的 WebSocket 连接件。
 
@@ -8,7 +8,7 @@ Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bot
 
 ## 特性
 
-- **一份平台无关的消息转换**：Nuono 适配器已经把各平台事件投影成统一的 OneBot 形状（`message_type` / `message` 段 / `sender` / `raw_message` / `route`），插件只维护这一份转换即可覆盖所有平台。
+- **一份平台无关的消息转换**：Nuono 适配器已经把各平台事件投影成统一的 OneBot 形状（`message_type` / `message` 段 / `sender` / `raw_message` / `route`），插件只维护这一份转换即可覆盖所有平台，不读取平台私有原包。
 - **统一下发**：文本、图片（`base64://` / `link://` / `file://`）、@、引用、语音、视频、文件、Markdown、按钮退化、合并转发都走同一套转换；目标通过 Nuono 运行时路由精确解析，不拼平台私有 JSON。
 - **自动重连**：连接、收发、心跳、重连在同一个监督循环里。正常关闭、异常断开、心跳超时、读写出错都会按指数退避（带抖动）自动重连；插件禁用/卸载时由宿主任务作用域终止。
 - **心跳检测**：主动发送 WebSocket ping，超过阈值没有入站数据即判定连接失效；对端（uvicorn）默认约 20–40 秒的 ping 超时同样会被接管。
@@ -105,7 +105,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | `text` | `text` | 保留原始正文与命令前缀，由 GsCore 自己削前缀 |
 | `image` | `image` | 可公开访问的 URL 原样上报；其余交给 `Bot::read_inbound_image` 统一取字节并转 `base64://` |
 | `at` | `at` | 机器人被 @ 时会补一段 `at == bot_self_id`，GsCore 据此设置 `is_tome` |
-| `reply` | `reply` + `reply_id` | 引用正文与平台消息 ID 分开上报；正文取统一事件快照，缺失时只报 ID |
+| `reply` | `reply` + `reply_id` + `image` | 统一消息体 `reply` 快照拆成 GsCore 的正文、消息 ID 与顶层引用图；GsCore 插件从 `ev.reply` / `ev.reply_id` / `ev.image_list` 读取 |
 | `record` / `video` | `record` / `video` | 通过 `Bot::read_inbound_file` 统一转 `base64://` |
 | `file` | `file` | 转为 GsCore 的 `文件名|内容` 格式 |
 | `node` / `forward` | `node` | 按深度上限展开为扁平段；失败保留 `[合并转发]` 标记 |
@@ -134,7 +134,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 
 - **只上报消息类事件**：本插件只声明消息事件过滤器，GsCore 的进群/退群/戳一戳等通知暂不会从 Nuono 上报。
 - **不转发被其他插件认领的消息**：本插件使用空前缀探测回调，未被其他 Nuono 插件前缀认领的消息才会进入转换。已被其他插件前缀认领的 Nuono 命令不会被重复送往 GsCore。
-- **引用正文**：优先使用 Nuono 统一事件 `reply` 段携带的引用快照正文，并同时上报 `reply_id`；平台没有提供快照时只上报 ID，GsCore 的「引用正文」可能为空。
+- **引用消息**：只读取 Nuono 统一消息体的 `reply` 快照，不解析平台原生包。快照里的 `text` → GsCore `reply`，`id` → `reply_id`，`images` → 顶层 `image` 段（GsCore 要求引用图随消息一并上报）；快照缺字段时按已有段上报。
 - **合并转发展开**：依赖平台适配器实现 `get_forward_msg`（OneBot 支持）；其他平台展开失败时只保留 `[合并转发]` 标记。
 - **撤回/禁言**：当前实现覆盖 OneBot v11 的 `delete_msg` / `set_group_ban`；QQ 官方等平台会记录警告并跳过，不会误发空消息。
 - **消息帧上限**：GsCore 与插件默认都按 64 MiB 收发；超大 base64 图片仍可能被平台或 GsCore 拒收，可开启 GsCore 的「发送图片自动转链接」降低带宽。
