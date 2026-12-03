@@ -295,6 +295,7 @@ async fn forwards_group_message_as_unified_gscore_receive() {
         "raw_message": "gs帮助",
         "route": route_value(),
         "message": [
+            {"type": "reply", "data": {"id": "41", "text": "上一条命令", "sender_id": "777"}},
             {"type": "at", "data": {"qq": "10000"}},
             {"type": "text", "data": {"text": "gs帮助"}},
             {"type": "image", "data": {"url": "https://example.com/a.png"}}
@@ -330,6 +331,15 @@ async fn forwards_group_message_as_unified_gscore_receive() {
     assert!(receive.content.iter().any(|message| {
         message.type_str() == "image" && message.data_str() == Some("https://example.com/a.png")
     }));
+    // 新统一消息体把引用拆成 reply（正文）+ reply_id（平台消息 ID）。
+    assert!(receive.content.iter().any(|message| {
+        message.type_str() == "reply" && message.data_str() == Some("上一条命令")
+    }));
+    assert!(
+        receive.content.iter().any(|message| {
+            message.type_str() == "reply_id" && message.data_str() == Some("41")
+        })
+    );
     // 平台已经 @ 了机器人时，上报的 at 段与 bot_self_id 对齐即可，不重复追加。
     let at_count = receive
         .content

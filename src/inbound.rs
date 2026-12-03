@@ -292,6 +292,11 @@ impl<'a> ContentBuilder<'a> {
                         }
                     }
                     "reply" | "reply_id" => {
+                        // GsCore 新协议：reply 放被引用正文，reply_id 放平台消息 ID。
+                        // 旧事件只有 ID 字符串时 reply 缺失，仍按 reply_id 上报。
+                        if let Some(text) = reply_text_of(data) {
+                            content.push(Message::new("reply", Value::String(text)));
+                        }
                         if let Some(id) = value_to_id(data) {
                             content.push(Message::reply_id(id));
                         }
@@ -644,6 +649,13 @@ fn text_of(data: &Value) -> Option<String> {
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
+/// 引用段快照正文。只认对象里的 `text`：旧事件把消息 ID 直接放在 data 上，
+/// 不能把数字 ID 误当成引用正文。
+fn reply_text_of(data: &Value) -> Option<String> {
+    let text = data.get("text")?.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_string())
+}
+
 /// 提取消息段里的媒体来源。图片优先取可下载的 `url`，其余按 `file`/`source`/`path` 兜底。
 fn media_source<'a>(data: &'a Value, prefer_url: bool) -> Option<&'a str> {
     let direct = |value: &'a Value| value.as_str().filter(|text| !text.trim().is_empty());
@@ -733,6 +745,16 @@ mod tests {
         assert_eq!(value_to_id(&json!({"qq": "456"})), Some("456".into()));
         assert_eq!(value_to_id(&json!({"id": 789})), Some("789".into()));
         assert_eq!(value_to_id(&Value::Null), None);
+    }
+
+    #[test]
+    fn reply_snapshot_text_is_separate_from_message_id() {
+        assert_eq!(
+            reply_text_of(&json!({"id": "41", "text": "引用正文"})),
+            Some("引用正文".into())
+        );
+        assert_eq!(reply_text_of(&json!({"id": "41", "text": "  "})), None);
+        assert_eq!(reply_text_of(&json!("41")), None);
     }
 
     #[test]

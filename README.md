@@ -1,6 +1,6 @@
 # nuono-plugin-gscore-connector
 
-当前版本：**1.0.0**
+当前版本：**1.0.1**
 
 Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bots/gsuid_core) 之间的 WebSocket 连接件。
 
@@ -105,7 +105,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | `text` | `text` | 保留原始正文与命令前缀，由 GsCore 自己削前缀 |
 | `image` | `image` | 可公开访问的 URL 原样上报；其余交给 `Bot::read_inbound_image` 统一取字节并转 `base64://` |
 | `at` | `at` | 机器人被 @ 时会补一段 `at == bot_self_id`，GsCore 据此设置 `is_tome` |
-| `reply` | `reply_id` | 引用消息 ID；引用的纯文本在 Nuono 统一事件中不可得，因此不填 `reply` |
+| `reply` | `reply` + `reply_id` | 引用正文与平台消息 ID 分开上报；正文取统一事件快照，缺失时只报 ID |
 | `record` / `video` | `record` / `video` | 通过 `Bot::read_inbound_file` 统一转 `base64://` |
 | `file` | `file` | 转为 GsCore 的 `文件名|内容` 格式 |
 | `node` / `forward` | `node` | 按深度上限展开为扁平段；失败保留 `[合并转发]` 标记 |
@@ -132,9 +132,9 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 
 ## 限制与说明
 
-- **只上报消息类事件**：当前 Nuono 插件管线只把 `post_type=message` 事件派发给插件，因此 GsCore 的三种标准 meta 事件（进群/退群/戳一戳）暂不能从 Nuono 上报。
+- **只上报消息类事件**：本插件只声明消息事件过滤器，GsCore 的进群/退群/戳一戳等通知暂不会从 Nuono 上报。
 - **不转发被其他插件认领的消息**：本插件使用空前缀探测回调，未被其他 Nuono 插件前缀认领的消息才会进入转换。已被其他插件前缀认领的 Nuono 命令不会被重复送往 GsCore。
-- **引用正文**：Nuono 统一事件只暴露被引用消息的 ID，因此上报的 `reply` 为空、只发 `reply_id`；GsCore 的「引用正文」类功能可能拿不到原文。
+- **引用正文**：优先使用 Nuono 统一事件 `reply` 段携带的引用快照正文，并同时上报 `reply_id`；平台没有提供快照时只上报 ID，GsCore 的「引用正文」可能为空。
 - **合并转发展开**：依赖平台适配器实现 `get_forward_msg`（OneBot 支持）；其他平台展开失败时只保留 `[合并转发]` 标记。
 - **撤回/禁言**：当前实现覆盖 OneBot v11 的 `delete_msg` / `set_group_ban`；QQ 官方等平台会记录警告并跳过，不会误发空消息。
 - **消息帧上限**：GsCore 与插件默认都按 64 MiB 收发；超大 base64 图片仍可能被平台或 GsCore 拒收，可开启 GsCore 的「发送图片自动转链接」降低带宽。
@@ -152,25 +152,6 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | 回复发不到平台 | 查看日志中的「找不到对应的 Nuono 机器人路由」；确认对应平台适配器在线、`bot_self_id` 与上报一致 |
 | 图片/语音发不出 | 平台适配器可能不支持该媒体类型；查看 GsCore/插件告警日志 |
 
-## 测试
-
-`cargo plugin test plugins/nuono-plugin-gscore-connector` 会运行单元与集成测试，覆盖：
-
-- 统一消息体字段、@ 提及、权限映射、平台过滤；
-- 出站消息段转换、按钮退化、合并转发拆分、QQ 官方被动回复回填 `msg_id`；
-- 日志包、撤回/禁言控制包、`echo` 回执；
-- 本地控制命令不转发；
-- 本地模拟 GsCore 服务下的**心跳超时自动重连**与**断线自动重连**。
-
-另有一个默认忽略的**真实 GsCore 往返冒烟测试**：本地运行 GsCore 后执行
-
-```bash
-# PowerShell
-$env:GSCORE_SMOKE_URL = "ws://127.0.0.1:8765"
-cargo test -- --ignored --nocapture real_gscore_roundtrip_smoke
-```
-
-它会真实连接 GsCore、上报一条 `ww分析`，并把 GsCore 的回复经插件投递到捕获型 Bot 后打印动作摘要。可选环境变量：`GSCORE_SMOKE_TOKEN`、`GSCORE_SMOKE_BOT_ID`（默认 `onebot`）、`GSCORE_SMOKE_TEXT`（默认 `ww分析`）。
 
 ## 许可
 
