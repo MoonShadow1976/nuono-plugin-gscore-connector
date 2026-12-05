@@ -1,6 +1,6 @@
 # nuono-plugin-gscore-connector
 
-当前版本：**1.0.4**
+当前版本：**1.0.5**
 
 Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bots/gsuid_core) 之间的 WebSocket 连接件。
 
@@ -9,7 +9,8 @@ Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bot
 ## 特性
 
 - **一份平台无关的消息转换**：Nuono 适配器已经把各平台事件投影成统一的 OneBot 形状（`message_type` / `message` 段 / `sender` / `raw_message` / `route`），插件只维护这一份转换即可覆盖所有平台，不读取平台私有原包。
-- **统一下发**：文本、图片（`base64://` / `link://` / `file://`）、@、引用、语音、视频、文件、Markdown、按钮退化、合并转发都走同一套转换；目标通过 Nuono 运行时路由精确解析，不拼平台私有 JSON。
+- **统一下发**：文本、图片（`base64://` / `link://` / `file://`）、@、引用、语音、视频、文件、Markdown、模板 Markdown、按钮退化、合并转发都走同一套转换；目标通过 Nuono 运行时路由精确解析，不拼平台私有 JSON。
+- **QQ 官方被动回复窗口**：只有本连接确实收到、且仍在窗口内的 `msg_id` 才作为被动回复；订阅推送保存的旧 `msg_id` 超出窗口后自动改发主动消息，避免整条推送被 QQ 拒绝。
 - **自动重连**：连接、收发、心跳、重连在同一个监督循环里。正常关闭、异常断开、心跳超时、读写出错都会按指数退避（带抖动）自动重连；插件禁用/卸载时由宿主任务作用域终止。
 - **心跳检测**：主动发送 WebSocket ping，超过阈值没有入站数据即判定连接失效；对端（uvicorn）默认约 20–40 秒的 ping 超时同样会被接管。
 - **完整协议支持**：二进制帧、`log_*` 日志回显、`echo` 撤回回执、`excute_delete_message` / `excute_ban_user` 控制包、`[合并转发]` 标记。
@@ -123,8 +124,9 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | `record` / `video` | 语音/视频段 |
 | `file` | 文件段（平台不支持时由 Nuono 适配器决定降级或报错） |
 | `markdown` | Markdown 段；不支持富文本的平台由 Nuono 统一降级为文本 |
+| `template_markdown` | QQ 官方模板 Markdown 原样下发；其他平台退化为模板参数文字 |
 | `buttons` / `template_buttons` | 退化为 `[按钮] 文本 / 文本` 文本提示，用户仍可手动输入命令 |
-| `node` | 无原生合并转发的平台逐条发送（部分平台缺原生转发能力） |
+| `node` | 无原生合并转发的平台逐条发送；节点内文本、图片、@、语音、视频、文件都会保留 |
 | `group` / `image_size` | 路由/渲染辅助字段，忽略 |
 | `log_*` | 按等级写入 Nuono 日志，**不会**当消息发送 |
 | `excute_delete_message` / `excute_ban_user` | 撤回/禁言控制包，执行平台动作而不是发消息 |
@@ -139,7 +141,9 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 - **撤回/禁言**：当前实现覆盖 OneBot v11 的 `delete_msg` / `set_group_ban`；QQ 官方等平台会记录警告并跳过，不会误发空消息。
 - **消息帧上限**：GsCore 与插件默认都按 64 MiB 收发；超大 base64 图片仍可能被平台或 GsCore 拒收，可开启 GsCore 的「发送图片自动转链接」降低带宽。
 - **`wss://` 证书**：插件使用系统可信的公共根证书校验。自签名证书的反代需要换成受信任证书，或让 Nuono 与 GsCore 走内网 `ws://`。
-- **QQ 频道**：QQ 官方适配器对频道消息的下发能力有限；QQ 群/私聊（`qqgroup`）已按 `msg_id` 构造被动回复，其余类型会记录警告。
+- **QQ 频道**：QQ 官方适配器对频道消息的下发能力有限；QQ 群/私聊（`qqgroup`）在被动回复窗口内按 `msg_id` 回复，窗口外按主动消息发送。
+- **QQ 官方定时推送**：QQ 官方的群/私聊主动消息受平台配额限制；订阅推送（公告等）会复用订阅时的旧 `msg_id`，插件会自动改发主动消息，但若机器人没有主动消息配额，平台仍会拒绝。需要稳定推送建议通过 OneBot（如 NapCat）接入，或确认机器人已具备主动消息权限。
+- **GsCore 不会收到平台投递结果**：GsCore 的 `target_send` 只负责把 `MessageSend` 写进 WebSocket，平台是否真正接收要看 Nuono/插件日志；因此「GsCore 无报错」不等于用户一定收到。
 
 ## 排查
 
@@ -151,6 +155,9 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | GsCore 收不到命令 | 群里默认需要 @ 机器人（或把 `require_at_in_group` 设为 false）；确认平台 `bot_id` 映射与 GsCore 触发器一致 |
 | 回复发不到平台 | 查看日志中的「找不到对应的 Nuono 机器人路由」；确认对应平台适配器在线、`bot_self_id` 与上报一致 |
 | 图片/语音发不出 | 平台适配器可能不支持该媒体类型；查看 GsCore/插件告警日志 |
+| 定时推送（公告/体力）收不到 | 先在 Nuono 日志搜索「投递 GsCore 下发消息失败」「QQ 官方下发消息引用的 msg_id 已超出被动回复窗口」「找不到对应的 Nuono 机器人路由」；QQ 官方群推送还受主动消息配额限制，GsCore 侧不会报错 |
+| GsCore 日志出现「[订阅] 机器人xxx不存在, 该消息无法发送!」 | 订阅记录里的 `WS_BOT_ID` 还是旧连接 ID（换连接件/换平台后最常见），GsCore 在 `Subscribe.send()` 里就返回了，根本不会发到 Nuono。用当前连接重新订阅，或按当前 `connection_bot_id` 更新 `subscribe.WS_BOT_ID`；换平台时还要同步 `bot_id` / `bot_self_id` / `group_id` / `user_id` |
+| 按钮/模板消息收不到 | QQ 官方支持 `template_markdown`；其他平台会退化为文字。`card` 段仍未支持，日志会给出告警 |
 | 引用图没进 GsCore | 确认宿主已为引用消息补全统一消息体快照（宿主日志中的入站引用补齐）；OneBot 需要协议端支持 `get_msg`（NapCat / Lagrange / go-cqhttp 均支持），QQ 官方依赖原包自带的引用快照 |
 
 

@@ -37,6 +37,7 @@ pub(crate) async fn forward(
     let event = Event::new(&raw);
     if let Some(outcome) = convert(&bridge, &settings, &event, route).await {
         bridge.remember_route(&outcome.receive.bot_id, &outcome.route);
+        bridge.remember_inbound_message(&outcome.receive.bot_id, &outcome.receive.msg_id);
         bridge.enqueue_receive(&outcome.receive);
     }
 }

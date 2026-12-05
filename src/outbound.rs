@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nuono_plugin::serde_json::{Value, json};
-use nuono_plugin::{MessageSegment, RuntimeActionReceipt, RuntimeBotRoute, RuntimeMessageTarget};
+use nuono_plugin::{
+    MessageSegment, RuntimeActionReceipt, RuntimeBotRoute, RuntimeMessageTarget, RuntimeTargetKind,
+};
 
 use crate::bridge::Bridge;
 use crate::protocol::{GsLogLevel, Message, MessageSend, split_file_payload};
@@ -84,7 +86,7 @@ pub(crate) async fn process(bridge: Arc<Bridge>, send: MessageSend) {
         return;
     };
 
-    let frames = encode_content(&send);
+    let frames = encode_content(&send, &route.platform);
     let echo = send.echo.clone().filter(|echo| !echo.is_empty());
     if frames.is_empty() {
         tracing::warn!("GsCore 下发消息没有可投递的内容段");
@@ -93,9 +95,10 @@ pub(crate) async fn process(bridge: Arc<Bridge>, send: MessageSend) {
         }
         return;
     }
+    let reply_to = passive_reply_id(&bridge, &route, &target, &send);
 
     let Some(echo) = echo else {
-        send_frames(&bridge, &target, &send, &frames, false).await;
+        send_frames(&bridge, &target, &frames, false, reply_to.as_deref()).await;
         return;
     };
 
@@ -106,19 +109,26 @@ pub(crate) async fn process(bridge: Arc<Bridge>, send: MessageSend) {
         let task_frames = frames.clone();
         let task_send = send.clone();
         let task_echo = echo.clone();
+        let task_reply_to = reply_to.clone();
         let spawned = bridge
             .tasks()
             .try_spawn("gscore-connector-recall-send", async move {
-                let ids =
-                    send_frames(&task_bridge, &task_target, &task_send, &task_frames, true).await;
+                let ids = send_frames(
+                    &task_bridge,
+                    &task_target,
+                    &task_frames,
+                    true,
+                    task_reply_to.as_deref(),
+                )
+                .await;
                 send_receipt(&task_bridge, &task_send, &task_echo, &ids);
             });
         if !spawned {
-            let ids = send_frames(&bridge, &target, &send, &frames, true).await;
+            let ids = send_frames(&bridge, &target, &frames, true, reply_to.as_deref()).await;
             send_receipt(&bridge, &send, &echo, &ids);
         }
     } else {
-        send_frames(&bridge, &target, &send, &frames, false).await;
+        send_frames(&bridge, &target, &frames, false, reply_to.as_deref()).await;
         send_receipt(&bridge, &send, &echo, &[]);
     }
 }
@@ -161,17 +171,52 @@ fn build_target(route: &RuntimeBotRoute, send: &MessageSend) -> Option<RuntimeMe
     }
 }
 
+/// QQ 官方被动回复 ID 的判定。
+///
+/// GsCore 的定时推送会复用订阅时保存的 `msg_id`，QQ 官方却在 5 分钟后就不再接受该 ID；
+/// 只有本连接确实收到过、且仍在窗口内的消息才允许作为被动回复。窗口外一律按主动消息
+/// 发送，否则 QQ 会直接拒绝整条推送，而 GsCore 侧看不到任何错误。
+fn passive_reply_id(
+    bridge: &Bridge,
+    route: &RuntimeBotRoute,
+    target: &RuntimeMessageTarget,
+    send: &MessageSend,
+) -> Option<String> {
+    if !route.platform.eq_ignore_ascii_case("qq_official") {
+        return None;
+    }
+    if !matches!(
+        target.kind(),
+        RuntimeTargetKind::Group { .. } | RuntimeTargetKind::Private { .. }
+    ) {
+        return None;
+    }
+    let msg_id = send.msg_id.trim();
+    if msg_id.is_empty() {
+        return None;
+    }
+    if bridge.passive_reply_window_open(&send.bot_id, msg_id) {
+        return Some(msg_id.to_string());
+    }
+    tracing::warn!(
+        bot_id = %send.bot_id,
+        msg_id = %truncate(msg_id, 24),
+        "QQ 官方下发消息引用的 msg_id 已超出被动回复窗口，改为主动消息发送"
+    );
+    None
+}
+
 /// 逐帧投递，返回平台消息 ID 列表（用于 `echo` 回执）。
 ///
 /// 绝大多数平台走 Nuono 的标准 `send_routed` / `send_routed_notify`；QQ 官方是被动回复
-/// 平台，发送时必须回填原消息 `msg_id`，而标准入口不携带额外参数，因此这里按同一套
-/// 目标参数构造动作后再补上 `message_id`（富文本段由 QQ 适配器自行解析）。
+/// 平台，回复窗口内的消息需要回填原消息 `msg_id`，而标准入口不携带额外参数，因此这里
+/// 按同一套目标参数构造动作后再补上 `message_id`（富文本段由 QQ 适配器自行解析）。
 async fn send_frames(
     bridge: &Bridge,
     target: &RuntimeMessageTarget,
-    send: &MessageSend,
     frames: &[Vec<MessageSegment>],
     want_ids: bool,
+    reply_to: Option<&str>,
 ) -> Vec<String> {
     let Some(bot) = bridge.bot() else {
         tracing::warn!("插件没有可用的 Bot 上下文，无法投递 GsCore 下发消息");
@@ -188,7 +233,7 @@ async fn send_frames(
             continue;
         }
         if passive_reply_platform {
-            let action = match build_passive_reply_action(target, frame, &send.msg_id) {
+            let action = match build_passive_reply_action(target, frame, reply_to) {
                 Ok(action) => action,
                 Err(error) => {
                     bridge
@@ -277,7 +322,7 @@ async fn send_frames(
 fn build_passive_reply_action(
     target: &RuntimeMessageTarget,
     frame: &[MessageSegment],
-    msg_id: &str,
+    msg_id: Option<&str>,
 ) -> Result<Value, String> {
     let message = nuono_plugin::SendableMessage::Segments(frame.to_vec());
     let mut action = nuono_plugin::api::routed::build_send_msg_action_owned(
@@ -286,10 +331,10 @@ fn build_passive_reply_action(
         message,
     )
     .map_err(|error| error.to_string())?;
-    if !msg_id.trim().is_empty()
+    if let Some(msg_id) = msg_id.map(str::trim).filter(|value| !value.is_empty())
         && let Some(params) = action.get_mut("params").and_then(Value::as_object_mut)
     {
-        params.insert("message_id".into(), json!(msg_id.trim()));
+        params.insert("message_id".into(), json!(msg_id));
     }
     Ok(action)
 }
@@ -300,7 +345,10 @@ fn send_receipt(bridge: &Bridge, send: &MessageSend, echo: &str, ids: &[String])
 }
 
 /// 把 GsCore 内容段编码成一批 Nuono 消息帧。
-pub(crate) fn encode_content(send: &MessageSend) -> Vec<Vec<MessageSegment>> {
+///
+/// `platform` 用于决定是否保留 QQ 官方的模板 Markdown；其他平台没有模板能力，
+/// 直接退化成可读文字，避免整条推送因富消息规划失败而丢失。
+pub(crate) fn encode_content(send: &MessageSend, platform: &str) -> Vec<Vec<MessageSegment>> {
     let mut frames: Vec<Vec<MessageSegment>> = Vec::new();
     let mut current: Vec<MessageSegment> = Vec::new();
     for segment in send.segments() {
@@ -323,10 +371,13 @@ pub(crate) fn encode_content(send: &MessageSend) -> Vec<Vec<MessageSegment>> {
                     current.push(MessageSegment::at_user(id));
                 }
             }
-            "reply" | "reply_id" => match decode_reply_id(data) {
-                Some(id) => current.push(MessageSegment::reply(id)),
-                None => warn_unsupported(kind),
-            },
+            // 引用 ID 不是数字时（QQ 官方是 `REFIDX_...`）由 `decode_reply_id` 记 debug；
+            // 被动回复已经通过 `message_id` 表达引用，不必再按“无法解析”告警。
+            "reply" | "reply_id" => {
+                if let Some(id) = decode_reply_id(data) {
+                    current.push(MessageSegment::reply(id));
+                }
+            }
             "record" | "voice" => match decode_media_source(data) {
                 Some(file) => current.push(MessageSegment::record(file)),
                 None => warn_unsupported(kind),
@@ -354,6 +405,18 @@ pub(crate) fn encode_content(send: &MessageSend) -> Vec<Vec<MessageSegment>> {
                     current.push(MessageSegment::text(text));
                 }
             }
+            "template_markdown" => {
+                if platform.eq_ignore_ascii_case("qq_official") {
+                    match decode_template_markdown(data) {
+                        Some(segment) => current.push(segment),
+                        None => warn_unsupported(kind),
+                    }
+                } else if let Some(text) = template_markdown_text(data) {
+                    current.push(MessageSegment::text(text));
+                } else {
+                    warn_unsupported(kind);
+                }
+            }
             "node" => {
                 if !current.is_empty() {
                     frames.push(std::mem::take(&mut current));
@@ -361,9 +424,9 @@ pub(crate) fn encode_content(send: &MessageSend) -> Vec<Vec<MessageSegment>> {
                 frames.extend(node_frames(data));
             }
             // `group` 是双 ID 平台的第二定位 ID，`image_size` 只配合 markdown 生效。
-            "group" | "image_size" | "template_markdown" | "card" => {}
+            "group" | "image_size" => {}
             other => {
-                tracing::debug!(kind = other, "忽略不支持的 GsCore 下发消息段");
+                tracing::warn!(kind = other, "忽略不支持的 GsCore 下发消息段");
             }
         }
     }
@@ -378,7 +441,65 @@ fn warn_unsupported(kind: &str) {
     tracing::warn!(kind, "GsCore 下发消息段内容无法解析，已跳过该段");
 }
 
+/// GsCore 的模板 Markdown（`{template_id, para}`）→ Nuono 的 `template_markdown` 段。
+fn decode_template_markdown(data: &Value) -> Option<MessageSegment> {
+    let object = data.as_object()?;
+    let template_id = object.get("template_id")?.as_str()?.trim();
+    if template_id.is_empty() || template_id.len() > 128 {
+        return None;
+    }
+    let mut params = std::collections::HashMap::new();
+    if let Some(raw) = object
+        .get("params")
+        .or_else(|| object.get("para"))
+        .and_then(Value::as_object)
+    {
+        for (key, value) in raw {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if key.is_empty() || key.len() > 128 || params.len() >= 32 {
+                continue;
+            }
+            params.insert(key.clone(), value.to_string());
+        }
+    }
+    Some(MessageSegment::template_markdown(template_id, params))
+}
+
+/// 模板 Markdown 无法表达时的文字回退：把模板参数按原顺序拼成可读正文。
+fn template_markdown_text(data: &Value) -> Option<String> {
+    let object = data.as_object()?;
+    let params = object
+        .get("params")
+        .or_else(|| object.get("para"))?
+        .as_object()?;
+    let mut keys: Vec<&String> = params.keys().collect();
+    keys.sort();
+    let mut parts = Vec::new();
+    for key in keys {
+        if let Some(text) = params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            parts.push(text.to_string());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn decode_image_source(data: &Value) -> Option<String> {
+    // 部分插件会把图片写成 `{"file": "..."}` / `{"url": "..."}` 对象。
+    if let Some(map) = data.as_object() {
+        for key in ["url", "file", "path", "file_id", "id"] {
+            if let Some(source) = map.get(key).and_then(decode_image_source) {
+                return Some(source);
+            }
+        }
+        return None;
+    }
     let raw = data.as_str()?.trim();
     if raw.is_empty() {
         return None;
@@ -402,6 +523,14 @@ fn decode_image_source(data: &Value) -> Option<String> {
 }
 
 fn decode_media_source(data: &Value) -> Option<String> {
+    if let Some(map) = data.as_object() {
+        for key in ["url", "file", "path", "file_id", "id"] {
+            if let Some(source) = map.get(key).and_then(decode_media_source) {
+                return Some(source);
+            }
+        }
+        return None;
+    }
     let raw = data.as_str()?.trim();
     if raw.is_empty() {
         return None;
@@ -517,6 +646,22 @@ fn node_frames(data: &Value) -> Vec<Vec<MessageSegment>> {
             "at" => {
                 if let Some(id) = data_id(data) {
                     frames.push(vec![MessageSegment::at_user(id)]);
+                }
+            }
+            "record" | "voice" => {
+                if let Some(file) = decode_media_source(data) {
+                    frames.push(vec![MessageSegment::record(file)]);
+                }
+            }
+            "video" => {
+                if let Some(file) = decode_media_source(data) {
+                    frames.push(vec![MessageSegment::video(file)]);
+                }
+            }
+            "file" => {
+                if let Some((name, content)) = data.as_str().and_then(split_file_payload) {
+                    let content = content.strip_prefix("link://").unwrap_or(content);
+                    frames.push(vec![MessageSegment::file(content, name)]);
                 }
             }
             _ => {}
@@ -671,7 +816,7 @@ mod tests {
             Message::text("查询"),
             Message::image("link://https://example.com/a.png"),
         ]);
-        let frames = encode_content(&send);
+        let frames = encode_content(&send, "onebot");
         assert_eq!(frames.len(), 1);
         assert_eq!(text_of(&frames[0][0]), "查询");
         let image = frames[0][1].to_json();
@@ -684,7 +829,7 @@ mod tests {
             Message::new("image", json!("not-a-valid-source")),
             Message::text("还在"),
         ]);
-        let frames = encode_content(&send);
+        let frames = encode_content(&send, "onebot");
         assert_eq!(frames.len(), 1);
         assert_eq!(text_of(&frames[0][0]), "还在");
     }
@@ -695,10 +840,56 @@ mod tests {
             Message::text("第一条"),
             Message::image("https://example.com/a.png"),
         ]);
-        let frames = encode_content(&send(vec![Message::text("开头"), node]));
+        let frames = encode_content(&send(vec![Message::text("开头"), node]), "onebot");
         assert_eq!(frames.len(), 3);
         assert_eq!(text_of(&frames[0][0]), "开头");
         assert_eq!(text_of(&frames[1][0]), "第一条");
+    }
+
+    #[test]
+    fn object_shaped_image_source_is_understood() {
+        let send = send(vec![Message::new(
+            "image",
+            json!({"url": "https://example.com/a.png", "file": "ignored"}),
+        )]);
+        let frames = encode_content(&send, "onebot");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0][0].to_json()["data"]["file"],
+            "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn template_markdown_is_preserved_for_qq_and_degrades_to_text_elsewhere() {
+        let template = Message::new(
+            "template_markdown",
+            json!({"template_id": "tpl-1", "para": {"content": "公告正文"}}),
+        );
+        let qq = encode_content(&send(vec![template.clone()]), "qq_official");
+        assert_eq!(qq.len(), 1);
+        let segment = qq[0][0].to_json();
+        assert_eq!(segment["type"], "template_markdown");
+        assert_eq!(segment["data"]["template_id"], "tpl-1");
+        assert_eq!(segment["data"]["params"]["content"], "公告正文");
+
+        let onebot = encode_content(&send(vec![template]), "onebot");
+        assert_eq!(text_of(&onebot[0][0]), "公告正文");
+    }
+
+    #[test]
+    fn forward_nodes_keep_media_segments() {
+        let node = Message::new(
+            "node",
+            json!([
+                {"type": "record", "data": "base64://AAAA"},
+                {"type": "file", "data": "a.txt|base64://QUJD"}
+            ]),
+        );
+        let frames = encode_content(&send(vec![node]), "onebot");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0][0].to_json()["type"], "record");
+        assert_eq!(frames[1][0].to_json()["type"], "file");
     }
 
     #[test]
@@ -729,11 +920,22 @@ mod tests {
         let route = RuntimeBotRoute::new("qq_official", "app-instance", "app-id");
         let target = RuntimeMessageTarget::group(route, "group-openid");
         let action =
-            build_passive_reply_action(&target, &[MessageSegment::text("hi")], "msg-1").unwrap();
+            build_passive_reply_action(&target, &[MessageSegment::text("hi")], Some("msg-1"))
+                .unwrap();
         assert_eq!(action["action"], "send_msg");
         assert_eq!(action["params"]["message_type"], "group");
         assert_eq!(action["params"]["group_openid"], "group-openid");
         assert_eq!(action["params"]["message_id"], "msg-1");
         assert_eq!(action["params"]["message"][0]["data"]["text"], "hi");
+    }
+
+    #[test]
+    fn qq_official_proactive_push_omits_message_id() {
+        let route = RuntimeBotRoute::new("qq_official", "app-instance", "app-id");
+        let target = RuntimeMessageTarget::group(route, "group-openid");
+        let action =
+            build_passive_reply_action(&target, &[MessageSegment::text("公告")], None).unwrap();
+        assert_eq!(action["action"], "send_msg");
+        assert!(action["params"].get("message_id").is_none());
     }
 }

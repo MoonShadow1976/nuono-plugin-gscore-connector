@@ -3,10 +3,10 @@
 //! 入站回调、WebSocket 收发任务、控制命令与状态卡都只通过这里交互，
 //! 避免各模块各自持有配置副本或重复解析平台映射。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nuono_plugin::serde_json::json;
 use nuono_plugin::{
@@ -21,6 +21,11 @@ use crate::protocol::{Message, MessageReceive, MessageSend};
 /// 入站待上报帧队列发送端容量下限与上限。
 const MIN_QUEUE_CAPACITY: usize = 16;
 const MAX_QUEUE_CAPACITY: usize = 8192;
+
+/// QQ 官方被动回复窗口：`msg_id` 只在收到后的 5 分钟内可回复（且最多 5 次），
+/// 这里留 1 分钟余量，避免拿订阅、推送时保存的旧 `msg_id` 去构造被动回复。
+const PASSIVE_REPLY_TTL: Duration = Duration::from_secs(4 * 60);
+const PASSIVE_REPLY_CAPACITY: usize = 512;
 
 /// 计数器快照。
 #[derive(Debug, Clone, Copy, Default)]
@@ -126,6 +131,53 @@ fn same_route(a: &RuntimeBotRoute, b: &RuntimeBotRoute) -> bool {
     a.platform == b.platform && a.instance_id == b.instance_id && a.bot_self_id == b.bot_self_id
 }
 
+/// 近期入站消息的被动回复窗口。
+///
+/// GsCore 的 `MessageSend.msg_id` 对「当前消息的回复」和「定时推送」都可能是非空值：
+/// 定时推送会复用订阅时保存的旧 `msg_id`。QQ 官方只接受 5 分钟内的 `msg_id`，
+/// 因此必须先按连接实际收到的消息核对，绝不能把旧 ID 原样塞进被动回复。
+#[derive(Debug, Default)]
+struct ReplyWindow {
+    entries: HashMap<(String, String), Instant>,
+    order: VecDeque<((String, String), Instant)>,
+}
+
+impl ReplyWindow {
+    fn remember(&mut self, bot_id: &str, msg_id: &str, now: Instant) {
+        let key = (bot_id.to_string(), msg_id.to_string());
+        self.entries.insert(key.clone(), now);
+        self.order.push_back((key, now));
+        self.prune(now);
+        while self.entries.len() > PASSIVE_REPLY_CAPACITY {
+            let Some((key, at)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key).is_some_and(|current| *current == at) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn is_open(&mut self, bot_id: &str, msg_id: &str, now: Instant) -> bool {
+        self.prune(now);
+        self.entries
+            .get(&(bot_id.to_string(), msg_id.to_string()))
+            .is_some_and(|at| now.saturating_duration_since(*at) < PASSIVE_REPLY_TTL)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((key, at)) = self.order.front().cloned() {
+            if now.saturating_duration_since(at) < PASSIVE_REPLY_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self.entries.get(&key).is_some_and(|current| *current == at) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 /// 连接件共享状态。
 #[derive(Debug)]
 pub struct Bridge {
@@ -144,6 +196,7 @@ pub struct Bridge {
     pub counters: Counters,
     status: Mutex<ConnectionStatus>,
     routes: Mutex<RouteCache>,
+    reply_window: Mutex<ReplyWindow>,
 }
 
 impl Bridge {
@@ -175,6 +228,7 @@ impl Bridge {
             counters: Counters::default(),
             status: Mutex::new(ConnectionStatus::default()),
             routes: Mutex::new(RouteCache::default()),
+            reply_window: Mutex::new(ReplyWindow::default()),
         })
     }
 
@@ -359,6 +413,32 @@ impl Bridge {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remember(gs_bot_id, route);
+    }
+
+    /// 记录一条已上报给 GsCore 的消息 ID，供 QQ 官方被动回复窗口核对。
+    pub(crate) fn remember_inbound_message(&self, gs_bot_id: &str, msg_id: &str) {
+        let gs_bot_id = gs_bot_id.trim();
+        let msg_id = msg_id.trim();
+        if gs_bot_id.is_empty() || msg_id.is_empty() {
+            return;
+        }
+        self.reply_window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remember(gs_bot_id, msg_id, Instant::now());
+    }
+
+    /// 该 `msg_id` 是否仍处于本连接收到的消息的被动回复窗口内。
+    pub(crate) fn passive_reply_window_open(&self, gs_bot_id: &str, msg_id: &str) -> bool {
+        let gs_bot_id = gs_bot_id.trim();
+        let msg_id = msg_id.trim();
+        if gs_bot_id.is_empty() || msg_id.is_empty() {
+            return false;
+        }
+        self.reply_window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_open(gs_bot_id, msg_id, Instant::now())
     }
 
     /// 解析 GsCore 下发消息对应的 Nuono 路由。
@@ -576,6 +656,30 @@ mod tests {
         assert_eq!(cache.candidate("onebot", "10000"), Some(onebot_a.clone()));
         assert_eq!(cache.candidate("onebot", ""), Some(onebot_b.clone()));
         assert_eq!(cache.candidate("telegram", ""), None);
+    }
+
+    #[test]
+    fn passive_reply_window_only_accepts_recent_inbound_messages() {
+        let mut window = ReplyWindow::default();
+        let now = Instant::now();
+        window.remember("qqgroup", "fresh", now);
+        assert!(window.is_open("qqgroup", "fresh", now));
+        assert!(window.is_open("qqgroup", "fresh", now + Duration::from_secs(60)));
+        assert!(!window.is_open("qqgroup", "fresh", now + PASSIVE_REPLY_TTL));
+        assert!(!window.is_open("qqgroup", "stale", now));
+        assert!(!window.is_open("onebot", "fresh", now));
+    }
+
+    #[test]
+    fn reply_window_capacity_evicts_oldest_entries() {
+        let mut window = ReplyWindow::default();
+        let now = Instant::now();
+        for index in 0..(PASSIVE_REPLY_CAPACITY + 8) {
+            window.remember("qqgroup", &format!("m{index}"), now);
+        }
+        assert_eq!(window.entries.len(), PASSIVE_REPLY_CAPACITY);
+        assert!(!window.is_open("qqgroup", "m0", now));
+        assert!(window.is_open("qqgroup", &format!("m{}", PASSIVE_REPLY_CAPACITY + 7), now));
     }
 
     #[test]

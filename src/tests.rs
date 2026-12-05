@@ -71,6 +71,10 @@ fn onebot_route() -> RuntimeBotRoute {
     RuntimeBotRoute::new("onebot", "10000", "10000")
 }
 
+fn qq_official_route() -> RuntimeBotRoute {
+    RuntimeBotRoute::new("qq_official", "app-instance", "102679542")
+}
+
 fn route_value() -> Value {
     json!({"platform": "onebot", "instance_id": "10000", "bot_self_id": "10000"})
 }
@@ -567,6 +571,69 @@ async fn outbound_messages_are_routed_and_encoded_for_the_platform() {
     assert_eq!(message[1]["data"]["file"], "https://example.com/a.png");
     assert_eq!(message[2]["type"], "at");
     assert_eq!(message[2]["data"]["qq"], "999");
+
+    bridge.tasks().shutdown().await;
+    host.shutdown().await.expect("关闭宿主");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qq_official_proactive_push_drops_stale_passive_reply_id() {
+    let core = MockCore::start().await;
+    let host = TestHost::new().expect("创建测试宿主");
+    let config = config_json(&core);
+    let ctx = host.context(PLUGIN_ID, config.clone()).expect("构建上下文");
+    let settings = Settings::new(Config::from_value(&config).expect("解析配置")).expect("构建设置");
+    let test_bot = TestBot::new();
+    test_bot.connect_route(qq_official_route());
+    let bridge = Bridge::new(ctx, settings, Some(Arc::new(test_bot.bot().clone())), 64);
+    bridge.start();
+    core.wait_for_connection().await;
+
+    // 订阅推送复用的是订阅时的 msg_id，早已超出 QQ 官方的被动回复窗口。
+    core.push_send(&MessageSend {
+        bot_id: "qqgroup".into(),
+        bot_self_id: "102679542".into(),
+        target_type: Some("group".into()),
+        target_id: Some("group-openid".into()),
+        msg_id: "subscription-time-msg-id".into(),
+        content: Some(vec![Message::image(
+            "link://https://example.com/announcement.jpg",
+        )]),
+        ..MessageSend::default()
+    });
+    wait_until("QQ 官方主动推送", Duration::from_secs(5), || {
+        !test_bot.actions().is_empty()
+    })
+    .await;
+    let stale = test_bot.actions().last().cloned().expect("应有出站动作");
+    assert_eq!(stale["action"], "send_msg");
+    assert!(
+        stale["params"].get("message_id").is_none(),
+        "过期 msg_id 不能作为 QQ 被动回复，否则整条推送会被平台拒绝"
+    );
+    assert_eq!(stale["params"]["group_openid"], "group-openid");
+
+    // 连接确实收到过、仍在窗口内的 ID 才允许作为被动回复。
+    bridge.remember_inbound_message("qqgroup", "fresh-inbound-msg");
+    core.push_send(&MessageSend {
+        bot_id: "qqgroup".into(),
+        bot_self_id: "102679542".into(),
+        target_type: Some("group".into()),
+        target_id: Some("group-openid".into()),
+        msg_id: "fresh-inbound-msg".into(),
+        content: Some(vec![Message::text("回复")]),
+        ..MessageSend::default()
+    });
+    wait_until("QQ 官方被动回复", Duration::from_secs(5), || {
+        test_bot.actions().len() >= 2
+    })
+    .await;
+    let fresh = test_bot
+        .actions()
+        .last()
+        .cloned()
+        .expect("应有第二条出站动作");
+    assert_eq!(fresh["params"]["message_id"], "fresh-inbound-msg");
 
     bridge.tasks().shutdown().await;
     host.shutdown().await.expect("关闭宿主");
