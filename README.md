@@ -1,6 +1,6 @@
 # nuono-plugin-gscore-connector
 
-当前版本：**1.0.3**
+当前版本：**1.0.4**
 
 Nuono 与 [GsCore（早柚核心 / gsuid_core）](https://github.com/Genshin-bots/gsuid_core) 之间的 WebSocket 连接件。
 
@@ -105,7 +105,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | `text` | `text` | 保留原始正文与命令前缀，由 GsCore 自己削前缀 |
 | `image` | `image` | 可公开访问的 URL 原样上报；其余交给 `Bot::read_inbound_image` 统一取字节并转 `base64://` |
 | `at` | `at` | 机器人被 @ 时会补一段 `at == bot_self_id`，GsCore 据此设置 `is_tome` |
-| `reply` | `reply` + `reply_id` + `image` | 统一消息体 `reply` 快照拆成 GsCore 的正文、消息 ID 与顶层引用图；快照缺失（OneBot v11 的 `reply` 段只有消息 ID）时按 ID 调用 `Bot::get_message`（OneBot 映射到 `get_msg`）反查补齐；GsCore 插件从 `ev.reply` / `ev.reply_id` / `ev.image_list` 读取 |
+| `reply` | `reply` + `reply_id` + `image` | 只读统一消息体 `reply` 快照：宿主已为 OneBot v11 等原包只有消息 ID 的平台自动补齐正文、发送者与图片，QQ 官方由适配器直接提供；插件把正文 / 消息 ID / 引用图拆成 GsCore 的三段，供 `ev.reply` / `ev.reply_id` / `ev.image_list` 读取 |
 | `record` / `video` | `record` / `video` | 通过 `Bot::read_inbound_file` 统一转 `base64://` |
 | `file` | `file` | 转为 GsCore 的 `文件名|内容` 格式 |
 | `node` / `forward` | `node` | 按深度上限展开为扁平段；失败保留 `[合并转发]` 标记 |
@@ -134,7 +134,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 
 - **只上报消息类事件**：本插件只声明消息事件过滤器，GsCore 的进群/退群/戳一戳等通知暂不会从 Nuono 上报。
 - **不转发被其他插件认领的消息**：本插件使用空前缀探测回调，未被其他 Nuono 插件前缀认领的消息才会进入转换。已被其他插件前缀认领的 Nuono 命令不会被重复送往 GsCore。
-- **引用消息**：优先读取 Nuono 统一消息体的 `reply` 快照：`text` → GsCore `reply`，`id` → `reply_id`，`images` → 顶层 `image` 段（GsCore 要求引用图随消息一并上报），不解析平台原生包。OneBot v11 的 `reply` 段只有消息 ID，平台也不提供引用快照，插件会按 ID 调用适配器反查（OneBot 映射到 `get_msg`，5 秒超时）补齐被引用正文与图片；反查失败或平台不支持反查时只上报 `reply_id`，消息照常送达。
+- **引用消息**：只读取 Nuono 统一消息体的 `reply` 快照：`text` → GsCore `reply`，`id` → `reply_id`，`images` → 顶层 `image` 段（GsCore 要求引用图随消息一并上报）。宿主会在分发前为 OneBot v11 等缺快照的平台自动补齐（内部映射 `get_msg`），QQ 官方由适配器原包提供，插件不做平台分支、不解析平台原生包，也不再自行反查。
 - **合并转发展开**：依赖平台适配器实现 `get_forward_msg`（OneBot 支持）；其他平台展开失败时只保留 `[合并转发]` 标记。
 - **撤回/禁言**：当前实现覆盖 OneBot v11 的 `delete_msg` / `set_group_ban`；QQ 官方等平台会记录警告并跳过，不会误发空消息。
 - **消息帧上限**：GsCore 与插件默认都按 64 MiB 收发；超大 base64 图片仍可能被平台或 GsCore 拒收，可开启 GsCore 的「发送图片自动转链接」降低带宽。
@@ -151,7 +151,7 @@ GsCore 的 `bot_id` 还决定 Markdown/按钮/模板能力（`SendMDPlatform` �
 | GsCore 收不到命令 | 群里默认需要 @ 机器人（或把 `require_at_in_group` 设为 false）；确认平台 `bot_id` 映射与 GsCore 触发器一致 |
 | 回复发不到平台 | 查看日志中的「找不到对应的 Nuono 机器人路由」；确认对应平台适配器在线、`bot_self_id` 与上报一致 |
 | 图片/语音发不出 | 平台适配器可能不支持该媒体类型；查看 GsCore/插件告警日志 |
-| 引用图没进 GsCore | 查看日志中的「反查引用消息失败/超时」；OneBot 需要协议端支持 `get_msg`（NapCat / Lagrange / go-cqhttp 均支持），QQ 官方不支持反查、只能依赖原包自带快照 |
+| 引用图没进 GsCore | 确认宿主已为引用消息补全统一消息体快照（宿主日志中的入站引用补齐）；OneBot 需要协议端支持 `get_msg`（NapCat / Lagrange / go-cqhttp 均支持），QQ 官方依赖原包自带的引用快照 |
 
 
 ## 许可
