@@ -7,6 +7,8 @@
 //! 文本、@、引用、图片、语音/视频、文件、合并转发都按 GsCore 协议做归一：
 //! - 图片：可公开访问的 URL 原样上报，其余交给 `Bot::read_inbound_image` 统一取字节后转 base64；
 //! - 语音/视频/文件：交给 `Bot::read_inbound_file` 统一取字节；
+//! - 引用：优先用统一消息体自带的快照；平台不提供快照（OneBot v11 的 `reply`
+//!   段只有消息 ID）时调用 `Bot::get_message` 反查 `get_msg` 补齐正文与引用图；
 //! - 合并转发：按深度上限展开成扁平的 `node` 段，失败只保留 `[合并转发]` 标记。
 
 use std::collections::HashSet;
@@ -15,8 +17,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use nuono_plugin::domain::MessageSegment as DomainMessageSegment;
 use nuono_plugin::serde_json::{Map, Value, json};
-use nuono_plugin::{Event, RuntimeBotRoute};
+use nuono_plugin::{Event, FetchedMessage, MessageLookup, RuntimeBotRoute};
 
 use crate::bridge::Bridge;
 use crate::config::Settings;
@@ -24,6 +27,10 @@ use crate::protocol::{Message, MessageReceive, NODE_MARK};
 
 /// 单条合并转发最多展开的消息段数量，避免超长转发占用内存和带宽。
 const MAX_FORWARD_ITEMS: usize = 200;
+
+/// 引用消息反查上限。OneBot v11 的 `reply` 段只有消息 ID，必须反查
+/// `get_msg` 才能拿到被引用正文与图片；超时后按「只有 ID」上报，不阻塞整条消息。
+const REPLY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 转换并入队一条入站消息。调用方负责把它放进插件的受管后台任务。
 pub(crate) async fn forward(
@@ -292,20 +299,7 @@ impl<'a> ContentBuilder<'a> {
                         }
                     }
                     "reply" | "reply_id" => {
-                        // GsCore 新协议：reply 放被引用正文，reply_id 放平台消息 ID。
-                        // 统一消息体的引用图快照（reply.data.images）必须拆成顶层 image 段，
-                        // GsCore 插件才能从 ev.image_list 读到被引用图片。
-                        if let Some(text) = reply_text_of(data) {
-                            content.push(Message::new("reply", Value::String(text)));
-                        }
-                        if let Some(id) = value_to_id(data) {
-                            content.push(Message::reply_id(id));
-                        }
-                        if self.config.forward_images {
-                            for source in reply_images_of(data) {
-                                self.push_reply_image(&source, &mut content).await;
-                            }
-                        }
+                        self.push_reply(data, &mut content).await;
                     }
                     "record" | "voice" => {
                         if self.config.forward_media
@@ -353,6 +347,81 @@ impl<'a> ContentBuilder<'a> {
             }
         }
         content
+    }
+
+    /// 引用段转换：GsCore 用 `reply`（被引用正文）、`reply_id`（平台消息 ID）
+    /// 与顶层 `image`（被引用图片）三段表达引用，插件从 `ev.reply` /
+    /// `ev.reply_id` / `ev.image_list` 读取。
+    ///
+    /// Nuono 统一消息体只在平台原包自带快照时才有 `text`/`images`（QQ 官方等）。
+    /// OneBot v11 的 `reply` 段只有消息 ID，必须按 ID 反查 `get_msg` 补齐，
+    /// 否则 GsCore 的 `ev.reply` 为空、`ev.image_list` 里也不会出现引用图。
+    async fn push_reply(&self, data: &Value, content: &mut Vec<Message>) {
+        let reply_id = value_to_id(data);
+        let mut text = reply_text_of(data);
+        let mut images = reply_images_of(data);
+        // 只有「既没正文也没图片」的快照缺失场景才反查：平台已提供快照时不额外发请求。
+        if text.is_none()
+            && images.is_empty()
+            && let Some(id) = reply_id.as_deref()
+            && let Some(fetched) = self.fetch_reply_snapshot(id).await
+        {
+            text = Some(fetched.text).filter(|text| !text.trim().is_empty());
+            images = reply_image_sources(&fetched.segments);
+        }
+        if let Some(text) = text {
+            content.push(Message::new("reply", Value::String(text)));
+        }
+        if let Some(id) = reply_id {
+            content.push(Message::reply_id(id));
+        }
+        if self.config.forward_images {
+            for source in images {
+                self.push_reply_image(&source, content).await;
+            }
+        }
+    }
+
+    /// 通过适配器按原生消息 ID 反查被引用消息；不支持反查、失败或超时都返回 `None`。
+    ///
+    /// OneBot 适配器会把该动作映射到标准 `get_msg`，QQ 官方等不支持反查的平台
+    /// 直接返回 `Unsupported`，此时保持「只上报引用 ID」的降级行为。
+    async fn fetch_reply_snapshot(&self, message_id: &str) -> Option<FetchedMessage> {
+        let bot = self.bridge.bot()?;
+        let lookup = tokio::time::timeout(
+            REPLY_LOOKUP_TIMEOUT,
+            bot.get_message(self.route, message_id),
+        )
+        .await;
+        match lookup {
+            Ok(Ok(MessageLookup::Available(message))) => Some(message),
+            Ok(Ok(MessageLookup::Unsupported)) => {
+                tracing::debug!(
+                    platform = self.platform,
+                    message_id,
+                    "平台不支持反查引用消息，仅上报引用 ID"
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    platform = self.platform,
+                    message_id,
+                    error = %error,
+                    "反查引用消息失败，仅上报引用 ID"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    platform = self.platform,
+                    message_id,
+                    "反查引用消息超时，仅上报引用 ID"
+                );
+                None
+            }
+            _ => None,
+        }
     }
 
     /// 引用图按 GsCore 协议拆成顶层 `image` 段，并与当前消息图片去重。
@@ -710,6 +779,24 @@ fn reply_images_of(data: &Value) -> Vec<String> {
     sources
 }
 
+/// 从反查到的规范化消息段里提取被引用图片的来源（按顺序去重）。
+///
+/// 只取 `Image` 段，正文由 `FetchedMessage::text` 提供；语音/视频/文件不随
+/// 引用图一起上报，避免把引用消息里的媒体误当成当前消息附件。
+fn reply_image_sources(segments: &[DomainMessageSegment]) -> Vec<String> {
+    let mut sources: Vec<String> = Vec::new();
+    for segment in segments {
+        let DomainMessageSegment::Image { source, .. } = segment else {
+            continue;
+        };
+        let source = source.as_str().trim();
+        if !source.is_empty() && !sources.iter().any(|existing| existing == source) {
+            sources.push(source.to_string());
+        }
+    }
+    sources
+}
+
 /// 提取消息段里的媒体来源。图片优先取可下载的 `url`，其余按 `file`/`source`/`path` 兜底。
 fn media_source<'a>(data: &'a Value, prefer_url: bool) -> Option<&'a str> {
     let direct = |value: &'a Value| value.as_str().filter(|text| !text.trim().is_empty());
@@ -835,6 +922,40 @@ mod tests {
         );
         assert!(reply_images_of(&json!({"id": "41"})).is_empty());
         assert!(reply_images_of(&json!({"images": []})).is_empty());
+    }
+
+    #[test]
+    fn reply_lookup_sources_keep_images_only_and_dedupe() {
+        use nuono_plugin::domain::FileSource;
+
+        let segments = vec![
+            DomainMessageSegment::Image {
+                source: FileSource::from_wire("https://example.com/quoted.png"),
+                id: None,
+            },
+            DomainMessageSegment::Text {
+                text: "被引用的正文".into(),
+            },
+            DomainMessageSegment::Image {
+                source: FileSource::from_wire("https://example.com/quoted.png"),
+                id: None,
+            },
+            DomainMessageSegment::Image {
+                source: FileSource::from_wire("abc.image"),
+                id: Some("file-id".into()),
+            },
+            DomainMessageSegment::At {
+                user_id: "123".into(),
+            },
+        ];
+        assert_eq!(
+            reply_image_sources(&segments),
+            vec![
+                "https://example.com/quoted.png".to_string(),
+                "abc.image".to_string()
+            ]
+        );
+        assert!(reply_image_sources(&[]).is_empty());
     }
 
     #[test]

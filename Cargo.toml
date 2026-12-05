@@ -1,6 +1,6 @@
 [package]
 name = "nuono-plugin-gscore-connector"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 publish = false
 authors = ["MoonShadow1976"]

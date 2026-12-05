@@ -495,6 +495,131 @@ async fn onebot_reply_snapshot_reports_text_id_and_images() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onebot_reply_without_snapshot_looks_up_quoted_message_for_text_and_image() {
+    let core = MockCore::start().await;
+    let host = TestHost::new().expect("创建测试宿主");
+    let config = config_json(&core);
+    let ctx = host.context(PLUGIN_ID, config.clone()).expect("构建上下文");
+    let settings = Settings::new(Config::from_value(&config).expect("解析配置")).expect("构建设置");
+    let mut test_bot = TestBot::new();
+    test_bot.connect_route(onebot_route());
+    // OneBot v11 的 get_msg 原生回包：引用段只有 ID，正文与图片要靠反查补齐。
+    test_bot.push_reply(json!({
+        "message_id": 41,
+        "raw_message": "[CQ:image,file=quoted.png] 被引用的图片",
+        "message": [
+            {"type": "image", "data": {"url": "https://example.com/onebot-quoted.png"}},
+            {"type": "text", "data": {"text": "被引用的图片"}}
+        ],
+        "sender": {"user_id": 777, "nickname": "引用者"}
+    }));
+    let bridge = Bridge::new(ctx, settings, Some(Arc::new(test_bot.bot().clone())), 64);
+    bridge.start();
+    core.wait_for_connection().await;
+
+    let event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "platform": "onebot",
+        "self_id": 10000,
+        "user_id": 999,
+        "group_id": 8888,
+        "message_id": "42",
+        "raw_message": "表情 要图",
+        "route": route_value(),
+        "message": [
+            {"type": "reply", "data": {"id": "41"}},
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": "表情 要图"}}
+        ],
+        "sender": {"user_id": 999, "nickname": "季落", "role": "member"}
+    });
+    assert!(matches!(
+        bridge.on_event(&Event::new(&event)).await,
+        PluginResponse::Continue
+    ));
+
+    let receive = next_receive(&core, Duration::from_secs(5))
+        .await
+        .expect("引用消息应上报一条 MessageReceive");
+    assert_eq!(receive.bot_id, "onebot");
+    assert_eq!(receive.group_id.as_deref(), Some("8888"));
+    assert_eq!(receive.user_id, "999");
+    // 反查到的正文与引用图都要按 GsCore 协议补齐。
+    assert_reply_content(
+        &receive,
+        "被引用的图片",
+        "41",
+        "https://example.com/onebot-quoted.png",
+    );
+    let lookups: Vec<Value> = test_bot
+        .actions()
+        .into_iter()
+        .filter(|action| action["action"] == "get_message")
+        .collect();
+    assert_eq!(lookups.len(), 1, "每条引用消息只应反查一次");
+    assert_eq!(lookups[0]["params"]["message_id"], "41");
+
+    bridge.tasks().shutdown().await;
+    host.shutdown().await.expect("关闭宿主");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onebot_reply_lookup_failure_still_reports_reply_id() {
+    let core = MockCore::start().await;
+    let host = TestHost::new().expect("创建测试宿主");
+    let config = config_json(&core);
+    let ctx = host.context(PLUGIN_ID, config.clone()).expect("构建上下文");
+    let settings = Settings::new(Config::from_value(&config).expect("解析配置")).expect("构建设置");
+    let mut test_bot = TestBot::new();
+    test_bot.connect_route(onebot_route());
+    test_bot.push_reply(json!({"status": "unsupported"}));
+    let bridge = Bridge::new(ctx, settings, Some(Arc::new(test_bot.bot().clone())), 64);
+    bridge.start();
+    core.wait_for_connection().await;
+
+    let event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "platform": "onebot",
+        "self_id": 10000,
+        "user_id": 999,
+        "group_id": 8888,
+        "message_id": "42",
+        "raw_message": "表情 要图",
+        "route": route_value(),
+        "message": [
+            {"type": "reply", "data": {"id": "41"}},
+            {"type": "text", "data": {"text": "表情 要图"}}
+        ],
+        "sender": {"user_id": 999, "nickname": "季落", "role": "member"}
+    });
+    assert!(matches!(
+        bridge.on_event(&Event::new(&event)).await,
+        PluginResponse::Continue
+    ));
+
+    let receive = next_receive(&core, Duration::from_secs(5))
+        .await
+        .expect("反查失败也应照常上报");
+    assert!(
+        receive.content.iter().any(|message| {
+            message.type_str() == "reply_id" && message.data_str() == Some("41")
+        })
+    );
+    assert!(
+        !receive
+            .content
+            .iter()
+            .any(|message| message.type_str() == "reply"),
+        "反查失败时不应伪造引用正文"
+    );
+
+    bridge.tasks().shutdown().await;
+    host.shutdown().await.expect("关闭宿主");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_filter_and_private_messages_respect_configuration() {
     let core = MockCore::start().await;
     let host = TestHost::new().expect("创建测试宿主");
